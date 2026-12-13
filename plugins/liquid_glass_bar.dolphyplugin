@@ -1,0 +1,537 @@
+__id__ = "liquid_glass_bar"
+__name__ = "液态玻璃底栏"
+__version__ = "0.1.0"
+__author__ = "wusbxicnq"
+__description__ = "仿 iOS 液态玻璃底栏：抓取底栏背后的真实像素，用 AGSL 着色器做透镜折射与色散"
+__icon__ = "rounded:blur_on"
+__permissions__ = []
+__library__ = False
+__design_library__ = False
+__dependencies__ = []
+
+# 液态玻璃底栏 —— 从零实现，思路：把底栏区域的真实界面像素抓下来，
+# 交给 AGSL RuntimeShader 做「圆角矩形透镜 + 位移折射 + RGB 分道色散 + 边缘高光」，
+# 于是玻璃里看不到的东西就是真实背景，凑近看还会跟着手势变形。
+# 需要 Android 13+（RuntimeShader）；低于 13 自动退化成渐变玻璃条。
+
+import math
+import time
+import traceback
+
+TABS = [
+    ("bluetooth", "蓝牙", ("bluetooth", "ble_section", "bt_")),
+    ("other", "功能", ("other", "ir_", "nfc_", "lan_", "qr_", "tv_", "universal",
+                       "flipper", "user_ir", "smarttv", "wifi_print", "audio_scanner",
+                       "nrf_scanner", "network_diagnostic", "plugin")),
+    ("settings", "设置", ("settings", "accent_color", "theme_mode")),
+]
+
+AGSL = """
+uniform shader content;
+uniform float2 res;
+uniform float dpx;
+uniform float4 bar;    // cx, cy, halfW, halfH
+uniform float4 lens;   // cx, cy, halfW, halfH
+uniform float rad;     // 圆角半径 px
+uniform float refr;    // 折射强度
+uniform float tint;    // 底栏暗度
+uniform float glow;    // 光泽
+
+float sdRound(float2 p, float2 c, float2 hs, float r) {
+    float2 q = abs(p - c) - hs + r;
+    return length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r;
+}
+
+half4 main(float2 p) {
+    float dB = sdRound(p, bar.xy, bar.zw, rad);
+    float dL = sdRound(p, lens.xy, lens.zw, min(lens.z, lens.w));
+    float aB = clamp(0.5 - dB, 0.0, 1.0);
+    if (aB <= 0.001) return half4(0.0);
+
+    // 越靠近边綠，折射位移越大：中间平、边上像厚玻璃把背景掰弯
+    float2 nL = normalize(p - lens.xy + float2(1e-4, 1e-4));
+    float depL = max(-dL, 0.0);
+    float m = lens.w * 1.10 * pow(1.0 - clamp(depL / (lens.w * 0.95), 0.0, 1.0), 2.0);
+    float2 nB = normalize(p - bar.xy + float2(1e-4, 1e-4));
+    float depB = max(-dB, 0.0);
+    m = max(m, bar.w * 0.10 * pow(1.0 - clamp(depB / (bar.w * 0.16), 0.0, 1.0), 2.0));
+    m *= refr;
+    float2 off = -nB * m;
+
+    float2 lo = float2(0.5);
+    float2 hi = res - 0.5;
+    float3 col = float3(content.eval(clamp(p + off * 0.86, lo, hi)).r,
+                        content.eval(clamp(p + off, lo, hi)).g,
+                        content.eval(clamp(p + off * 1.14, lo, hi)).b);
+
+    // 玻璃本体：压暗一点点 + 提亮边缘，形成厚度感
+    col = mix(col, float3(0.11, 0.10, 0.13), 0.10 * tint) + 0.012;
+    col += exp(-depB / (dpx * 2.2)) * 0.06 * glow;
+
+    // 选中镜片：比底栏更亮，带一圈高光
+    float inL = clamp(0.5 - dL, 0.0, 1.0);
+    col = mix(col, col + float3(0.05, 0.045, 0.06), inL * 0.85);
+    col += exp(-abs(dL) / (dpx * 1.6)) * 0.10 * glow;
+
+    float a = aB;
+    col = clamp(col, 0.0, 1.0);
+    return half4(float4(col * a, a));
+}
+"""
+
+
+def _argb(v):
+    return v - 0x100000000 if v >= 0x80000000 else v
+
+
+def _proxies():
+    from java import dynamic_proxy, jclass
+    Run = jclass("java.lang.Runnable")
+    Touch = jclass("android.view.View$OnTouchListener")
+    Pc = jclass("android.view.PixelCopy$OnPixelCopyFinishedListener")
+
+    class R(dynamic_proxy(Run)):
+        def __init__(self, fn):
+            super().__init__()
+            self.fn = fn
+
+        def run(self):
+            self.fn()
+
+    class T(dynamic_proxy(Touch)):
+        def __init__(self, fn):
+            super().__init__()
+            self.fn = fn
+
+        def onTouch(self, v, e):
+            return bool(self.fn(e))
+
+    class P(dynamic_proxy(Pc)):
+        def __init__(self, fn):
+            super().__init__()
+            self.fn = fn
+
+        def onPixelCopyFinished(self, code):
+            self.fn(int(code))
+
+    return R, T, P
+
+
+class LiquidGlassBar(BasePlugin):
+    # ------------------------------------------------------------------ 生命周期
+    def on_plugin_load(self):
+        self.alive = True
+        self.act = None
+        self.handler = None
+        self.dlg = None
+        self.iv = None
+        self.row = None
+        self.shader = None
+        self.re_ = None
+        self.busy = False
+        self.last_cap = 0.0
+        self.pending = None
+        self.dens = 3.0
+        self.win_w = 0
+        self.win_h = 0
+        self.bar_rect = None
+        self.sel = 0
+        self.lens_x = 0.0
+        self.lens_v = 0.0
+        self.lens_target = 0.0
+        self.down_x = 0.0
+        self.dragging = False
+        self.err = ""
+        try:
+            self.api.registerModule("OTHER", "液态玻璃底栏", "点此调参数",
+                                    "blur_on", "settings", 30)
+        except Exception:
+            pass
+        try:
+            self.hook_surface("bottom_bar", "placeholder", "replace", 100)
+        except Exception:
+            pass
+        self._boot()
+
+    def on_plugin_unload(self):
+        self.alive = False
+        self._teardown()
+
+    def on_plugin_disable(self):
+        self.alive = False
+        self._teardown()
+
+    def on_navigation(self, route):
+        try:
+            r = str(route).lower()
+            for i, (_, _, prefixes) in enumerate(TABS):
+                if r.startswith(prefixes):
+                    self.sel = i
+                    self.lens_target = self._tab_x(i)
+                    break
+        except Exception:
+            pass
+
+    def on_activity_destroy(self, activity):
+        self._teardown()
+
+    # ------------------------------------------------------------------ 启动
+    def _boot(self):
+        try:
+            from java import jclass
+            Handler = jclass("android.os.Handler")
+            Looper = jclass("android.os.Looper")
+            self.handler = Handler(Looper.getMainLooper())
+            self.R, self.T, self.P = _proxies()
+            self.copy_cb = self.P(self._on_copy)
+            self._post(self._setup, 300)
+        except Exception as e:
+            self._fail("boot", e)
+
+    def _post(self, fn, delay=0):
+        try:
+            r = self.R(fn)
+            if delay:
+                self.handler.postDelayed(r, delay)
+            else:
+                self.handler.post(r)
+        except Exception as e:
+            self._fail("post", e)
+
+    def _fail(self, stage, e):
+        try:
+            self.err = "%s: %s: %s" % (stage, type(e).__name__, str(e)[:160])
+            self.toast("液态玻璃: " + self.err)
+        except Exception:
+            pass
+
+    def _dp(self, v):
+        return int(v * self.dens + 0.5)
+
+    # ------------------------------------------------------------------ 组装
+    def _setup(self):
+        if not self.alive:
+            return
+        try:
+            from java import jclass
+            act = self.api.getActivity()
+            if act is None:
+                self._post(self._setup, 600)
+                return
+            self._teardown()
+            self.act = act
+            self.dens = float(act.getResources().getDisplayMetrics().density)
+            W = int(act.getResources().getDisplayMetrics().widthPixels)
+
+            bar_w = int(min(W * 0.92, self._dp(460)))
+            bar_h = self._dp(62)
+            pad = self._dp(10)
+            win_w = bar_w + pad * 2
+            win_h = bar_h + pad * 2
+
+            Dialog = jclass("android.app.Dialog")
+            FL = jclass("android.widget.FrameLayout")
+            FLP = jclass("android.widget.FrameLayout$LayoutParams")
+            IV = jclass("android.widget.ImageView")
+            LL = jclass("android.widget.LinearLayout")
+            LLP = jclass("android.widget.LinearLayout$LayoutParams")
+            TV = jclass("android.widget.TextView")
+            CD = jclass("android.graphics.drawable.ColorDrawable")
+
+            dlg = Dialog(act)
+            dlg.requestWindowFeature(1)
+            root = FL(act)
+
+            iv = IV(act)
+            iv.setScaleType(IV.ScaleType.FIT_XY)
+            root.addView(iv, FLP(-1, -1))
+
+            row = LL(act)
+            row.setOrientation(0)
+            row.setClickable(True)
+            row.setOnTouchListener(self.T(self._on_touch))
+            lpr = FLP(bar_w, bar_h)
+            lpr.leftMargin = pad
+            lpr.topMargin = pad
+            root.addView(row, lpr)
+
+            self.tabs = []
+            for i, (route, label, _) in enumerate(TABS):
+                tv = TV(act)
+                tv.setText(label)
+                tv.setGravity(17)
+                tv.setTextSize(13.0)
+                tv.setTextColor(_argb(0xE6FFFFFF))
+                row.addView(tv, LLP(0, -1, 1.0))
+                self.tabs.append(tv)
+
+            dlg.setContentView(root, FLP(win_w, win_h))
+            win = dlg.getWindow()
+            win.setBackgroundDrawable(CD(0))
+            win.clearFlags(2)
+            win.addFlags(8 | 32)
+            win.setLayout(win_w, win_h)
+            win.setGravity(80 | 1)
+            lp = win.getAttributes()
+            lp.y = self._dp(16)
+            lp.windowAnimations = 0
+            win.setAttributes(lp)
+
+            self.dlg, self.iv, self.row = dlg, iv, row
+            self.win_w, self.win_h = win_w, win_h
+            self.bar_w, self.bar_h, self.pad = bar_w, bar_h, pad
+            self._make_shader()
+            dlg.show()
+            self._post(self._capture, 60)
+            self._tick()
+        except Exception as e:
+            self._fail("setup", e)
+
+    def _make_shader(self):
+        self.shader = None
+        try:
+            from java import jclass
+            if int(jclass("android.os.Build$VERSION").SDK_INT) < 33:
+                return
+            self.re_ = jclass("android.graphics.RenderEffect")
+            sh = jclass("android.graphics.RuntimeShader")(AGSL)
+            sh.setFloatUniform("res", float(self.win_w), float(self.win_h))
+            sh.setFloatUniform("dpx", float(self.dens))
+            sh.setFloatUniform("bar",
+                               float(self.pad + self.bar_w / 2.0),
+                               float(self.pad + self.bar_h / 2.0),
+                               float(self.bar_w / 2.0),
+                               float(self.bar_h / 2.0))
+            sh.setFloatUniform("rad", float(self.bar_h / 2.0))
+            self.shader = sh
+            self.iv.setRenderEffect(self.re_.createRuntimeShaderEffect(sh, "content"))
+        except Exception as e:
+            self.shader = None
+            self._fail("shader", e)
+        # 没有着色器时给个渐变玻璃条，至少有东西
+        try:
+            from java import jclass, jarray, jint
+            if self.shader is None and self.row is not None:
+                GD = jclass("android.graphics.drawable.GradientDrawable")
+                g = GD()
+                g.setColor(_argb(0xE61B1720))
+                g.setCornerRadius(float(self.bar_h) / 2.0)
+                self.row.setBackground(g)
+        except Exception:
+            pass
+
+    # ------------------------------------------------------------------ 抓背景
+    def _tab_x(self, i):
+        n = max(1, len(TABS))
+        seg = self.bar_w / float(n)
+        return self.pad + seg * (i + 0.5)
+
+    def _capture(self):
+        if not self.alive or self.dlg is None or self.busy:
+            return
+        try:
+            from java import jclass, jarray, jint
+            now = time.time()
+            moving = abs(self.lens_v) > 8.0 or self.dragging
+            interval = 1.0 / 60.0 if moving else 1.0 / max(12.0, 30.0)
+            if now - self.last_cap < interval:
+                self._post(self._capture, 16)
+                return
+            self.last_cap = now
+
+            decor = self.act.getWindow().getDecorView()
+            dloc = jarray(jint)([0, 0])
+            rloc = jarray(jint)([0, 0])
+            decor.getLocationOnScreen(dloc)
+            self.row.getLocationOnScreen(rloc)
+            l = int(rloc[0] - dloc[0])
+            t = int(rloc[1] - dloc[1])
+            w = int(self.bar_w)
+            h = int(self.bar_h)
+            if w < 8 or h < 8:
+                self._post(self._capture, 60)
+                return
+            bmp = jclass("android.graphics.Bitmap").createBitmap(w, h,
+                    jclass("android.graphics.Bitmap$Config").ARGB_8888)
+            self.busy = True
+            self.pending = bmp
+            jclass("android.view.PixelCopy").request(
+                self.act.getWindow(),
+                jclass("android.graphics.Rect")(l, t, l + w, t + h),
+                bmp, self.copy_cb, self.handler)
+            self._post(self._capture, 16)
+        except Exception as e:
+            self.busy = False
+            self._fail("capture", e)
+            self._post(self._capture, 400)
+
+    def _on_copy(self, code):
+        self.busy = False
+        bmp = self.pending
+        self.pending = None
+        if code != 0 or bmp is None:
+            return
+        try:
+            self.iv.setImageBitmap(bmp)
+            old = getattr(self, "_bmp", None)
+            self._bmp = bmp
+            if old is not None and old is not bmp:
+                try:
+                    old.recycle()
+                except Exception:
+                    pass
+        except Exception as e:
+            self._fail("copy", e)
+
+    # ------------------------------------------------------------------ 动画
+    def _tick(self):
+        if not self.alive or self.dlg is None:
+            return
+        try:
+            # 弹簧：镜片追位置，过冲一点点再回弹
+            k = 260.0
+            c = 2.0 * 0.62 * math.sqrt(k)
+            dt = 0.016
+            for _ in range(3):
+                a = -k * (self.lens_x - self.lens_target) - c * self.lens_v
+                self.lens_v += a * dt
+                self.lens_x += self.lens_v * dt
+            self._push()
+            self._post(self._tick, 16)
+        except Exception as e:
+            self._fail("tick", e)
+
+    def _push(self):
+        if self.shader is None:
+            return
+        try:
+            n = max(1, len(TABS))
+            seg = self.bar_w / float(n)
+            hw = seg * 0.42
+            hh = self.bar_h * 0.5 - self._dp(5)
+            cy = self.pad + self.bar_h / 2.0
+            self.shader.setFloatUniform("lens", float(self.lens_x), float(cy),
+                                        float(hw), float(hh))
+        except Exception:
+            pass
+
+    # ------------------------------------------------------------------ 触摸
+    def _on_touch(self, e):
+        try:
+            from java import jclass
+            Action = jclass("android.view.MotionEvent")
+            act = int(e.getActionMasked())
+            x = float(e.getX())
+            if act == Action.ACTION_DOWN:
+                self.dragging = True
+                self.down_x = x
+                self.lens_target = self.pad + x
+                self.lens_v = 0.0
+                return True
+            if act == Action.ACTION_MOVE:
+                if self.dragging:
+                    self.lens_target = self.pad + x
+                return True
+            if act in (Action.ACTION_UP, Action.ACTION_CANCEL):
+                moved = abs(x - self.down_x) > self._dp(12)
+                idx = int(max(0, min(len(TABS) - 1, x / (self.bar_w / float(len(TABS))))))
+                self.dragging = False
+                self.sel = idx
+                self.lens_target = self._tab_x(idx)
+                try:
+                    self.navigate_app(TABS[idx][0])
+                except Exception:
+                    pass
+                self._hint(idx, moved)
+                return True
+        except Exception as e:
+            self._fail("touch", e)
+        return False
+
+    def _hint(self, idx, moved):
+        try:
+            for i, tv in enumerate(self.tabs):
+                tv.setTextColor(_argb(0xFFFFFFFF if i == idx else 0x99FFFFFF))
+                tv.setAlpha(1.0 if i == idx else 0.72)
+        except Exception:
+            pass
+
+    # ------------------------------------------------------------------ 清理
+    def _teardown(self):
+        try:
+            if self.dlg is not None:
+                self.dlg.dismiss()
+        except Exception:
+            pass
+        self.dlg = None
+        self.iv = None
+        self.row = None
+        self.shader = None
+        self.busy = False
+        bmp = getattr(self, "_bmp", None)
+        if bmp is not None:
+            try:
+                bmp.recycle()
+            except Exception:
+                pass
+        self._bmp = None
+
+    # ------------------------------------------------------------------ 设置页
+    def _slider(self, key, default, lo, hi, steps):
+        def cb(v):
+            self.set_setting(key, float(v))
+            self._apply(key, float(v))
+            self.refresh()
+        return cb
+
+    def _apply(self, key, v):
+        try:
+            if self.shader is None:
+                return
+            if key == "refr":
+                self.shader.setFloatUniform("refr", float(v / 100.0))
+            elif key == "tint":
+                self.shader.setFloatUniform("tint", float(v / 100.0))
+            elif key == "glow":
+                self.shader.setFloatUniform("glow", float(v / 100.0))
+        except Exception as e:
+            self._fail("apply", e)
+
+    def _get(self, key, default):
+        try:
+            return float(self.get_setting(key, default))
+        except Exception:
+            return float(default)
+
+    def _reset(self, _=None):
+        for k, v in (("refr", 100.0), ("tint", 100.0), ("glow", 100.0)):
+            self.set_setting(k, v)
+            self._apply(k, v)
+        self.refresh()
+
+    def screen_settings(self, ui, api, state):
+        W = "#FFFFFF"
+        W2 = "#B3FFFFFF"
+
+        def sl(label, key, default, lo, hi, steps):
+            return ui.column([
+                ui.text(label + ": " + str(int(self._get(key, default))), "titleSmall", W),
+                ui.slider(self._get(key, default), self._slider(key, default, lo, hi, steps),
+                          lo, hi, "", steps),
+            ], 0, 4)
+
+        return ui.scaffold(
+            title="液态玻璃底栏",
+            content=ui.lazy_column([
+                ui.text("玻璃质感", "titleMedium", W),
+                sl("折射强度", "refr", 100, 0, 200, 20),
+                sl("底栏暗度", "tint", 100, 0, 200, 20),
+                sl("边缘光泽", "glow", 100, 0, 200, 20),
+                ui.button("恢复默认", self._reset, "tonal", True, True),
+                ui.spacer(24),
+                ui.text("底栏本身就是实时预览：拖上面的滑杆，下面立刻变。", "bodySmall", W2),
+                ui.spacer(120),
+            ], 16, 12))
+
+    def screen_placeholder(self, ui, api, state):
+        return ui.spacer(height=2)
